@@ -191,12 +191,12 @@ blueprint:
 trigger_variables:
   time_entity: !input brushing_time_entity
   min_minutes: !input brushing_duration
-
-variables:
   morning_enabled: !input enable_morning
   evening_enabled: !input enable_evening
   morning_time: !input morning_reminder_time
   evening_time: !input evening_reminder_time
+
+variables:
   morning_seconds: >
     {% set parts = morning_time.split(':') %}
     {{ parts[0] | int * 3600 + parts[1] | int * 60 + (parts[2] | int if parts | length == 3 else 0) }}
@@ -247,9 +247,33 @@ triggers:
   - trigger: time
     at: !input evening_reminder_time
     id: 'evening_alarm'
-  - trigger: time_pattern
-    minutes: "/1"
-    id: 'reset'
+  - trigger: template
+    value_template: >
+      {% set m_parts = morning_time.split(':') %}
+      {% set e_parts = evening_time.split(':') %}
+      {% set m_sec = m_parts[0] | int * 3600 + m_parts[1] | int * 60 + (m_parts[2] | int if m_parts | length == 3 else 0) %}
+      {% set e_sec = e_parts[0] | int * 3600 + e_parts[1] | int * 60 + (e_parts[2] | int if e_parts | length == 3 else 0) %}
+      {% set m_active = morning_enabled and (not evening_enabled or m_sec != e_sec) %}
+      {% set two = m_active and evening_enabled %}
+      {% set offset = ((m_sec - e_sec) % 86400) / 2 if two else 43200 %}
+      {% set m_reset_min = (((e_sec if two else m_sec) + offset) % 86400) // 60 %}
+      {% set now_min = now().hour * 60 + now().minute %}
+      {{ m_active and ((now_min - m_reset_min) % 1440) < 720 }}
+    id: 'reset_morning'
+  - trigger: template
+    value_template: >
+      {% set m_parts = morning_time.split(':') %}
+      {% set e_parts = evening_time.split(':') %}
+      {% set m_sec = m_parts[0] | int * 3600 + m_parts[1] | int * 60 + (m_parts[2] | int if m_parts | length == 3 else 0) %}
+      {% set e_sec = e_parts[0] | int * 3600 + e_parts[1] | int * 60 + (e_parts[2] | int if e_parts | length == 3 else 0) %}
+      {% set m_active = morning_enabled and (not evening_enabled or m_sec != e_sec) %}
+      {% set two = m_active and evening_enabled %}
+      {% set offset = ((m_sec - e_sec) % 86400) / 2 if two else 43200 %}
+      {% set m_reset = ((e_sec if two else m_sec) + offset) % 86400 %}
+      {% set e_reset_min = (((m_reset if two else e_sec) + 43200) % 86400) // 60 %}
+      {% set now_min = now().hour * 60 + now().minute %}
+      {{ evening_enabled and ((now_min - e_reset_min) % 1440) < 720 }}
+    id: 'reset_evening'
 
 actions:
   - choose:
@@ -397,22 +421,21 @@ actions:
       # 3. Reset the helper and clear the expired notification.
       - conditions:
           - condition: trigger
-            id: 'reset'
-          - condition: template
-            value_template: >
-              {% set minute = trigger.now.hour * 60 + trigger.now.minute %}
-              {{ (morning_active and minute == morning_reset // 60)
-                 or (evening_enabled and minute == evening_reset // 60) }}
+            id:
+              - 'reset_morning'
+              - 'reset_evening'
         sequence:
           - variables:
-              reset_at: >
-                {% set tick = trigger.now %}
-                {% set minute = tick.hour * 60 + tick.minute %}
-                {% set reset = morning_reset if morning_active and minute == morning_reset // 60 else evening_reset %}
-                {{ as_timestamp(tick.replace(hour=0, minute=0, second=0, microsecond=0)
-                                + timedelta(seconds=reset)) }}
+              reset: "{{ morning_reset if trigger.id == 'reset_morning' else evening_reset }}"
+              delay_seconds: >
+                {% set local = now() %}
+                {% if (local.hour * 60 + local.minute) == (reset // 60) %}
+                  {{ [reset % 60 - (local.second + local.microsecond / 1000000), 0] | max }}
+                {% else %}
+                  0
+                {% endif %}
           - delay:
-              seconds: "{{ [reset_at - as_timestamp(now()), 0] | max }}"
+              seconds: "{{ delay_seconds }}"
           - action: input_boolean.turn_off
             target:
               entity_id: !input brushed_helper
