@@ -25,6 +25,7 @@ Standard time-based reminders are easily dismissed, and if they fire at the exac
 *   ⏳ **Randomized Snoozing:** Hitting "Snooze" waits a random duration (e.g., between 4.5 and 5.5 minutes) rather than a fixed 5 minutes.
 *   🔁 **Persistent Loops:** Snoozed notifications return until you brush, tap **Already Brushed**, or the tracking window ends.
 *   🧹 **Auto-Clearing:** A qualifying brushing session clears the alert. The blueprint also clears it when the tracking window ends.
+*   🔔 **Restart-Safe Notifications:** Notification buttons use window-scoped action IDs, so **Snooze** and **Already Brushed** keep working after Home Assistant restarts. A Restore-enabled timer helper can also preserve randomizer and snooze delays across restarts.
 
 ### When brushing counts
 
@@ -77,6 +78,7 @@ Feedback is always welcome! If you have suggestions for improving these automati
 1. **Back up first.** Save a copy of the installed blueprint YAML and your existing automation's YAML, especially if you used **Override Morning Check Time** or **Override Evening Check Time**.
 2. **Update in place.** In **Settings > Automations & scenes > Blueprints**, open the menu for the installed blueprint and select **Re-import blueprint**. For a manually installed or locally edited copy, [update the YAML at its existing path](https://www.home-assistant.io/docs/automation/using_blueprints/#updating-an-imported-blueprint-in-yaml) and reload automations. Merge any local edits you want to keep. Don't create a second automation.
 3. **Check the new schedule.** Your existing automation keeps its toothbrush sensors, toggle helper, notification device, and reminder times. Saved check-time overrides are ignored; you don't need to remove them from YAML. Review [when brushing counts](#when-brushing-counts) and adjust the reminder times if the new windows don't fit your routine. Dismiss any old reminder still on your phone; its buttons won't control a new reminder.
+4. **Optional restart-safe delays.** Leave **Delay Timer** empty for in-place operation with no extra helper. To preserve randomizer and snooze delays across restarts, select a Restore-enabled timer helper and use a separate timer for each automation instance.
 
 **To roll back**, restore the previous blueprint at the same path and reload automations. If you also changed your automation settings, restore the saved configuration using the automation's **Edit in YAML** menu.
 

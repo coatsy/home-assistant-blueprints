@@ -187,9 +187,22 @@ blueprint:
                   domain: sensor
                 - integration: laifen_ble
                   domain: sensor
+        delay_timer:
+          name: Delay Timer (Optional - Survive Restarts During Delays)
+          description: >-
+            Optional timer helper to replace in-memory randomizer and snooze delays
+            so pending reminders survive Home Assistant restarts and automation reloads.
+            Leave empty to use built-in delays (no new helper needed).
+            If used, enable "Restore" on the timer helper and use a separate timer per
+            automation instance.
+          default: ""
+          selector:
+            entity:
+              domain: timer
 
 trigger_variables:
   time_entity: !input brushing_time_entity
+  delay_timer: !input delay_timer
   min_minutes: !input brushing_duration
   morning_enabled: !input enable_morning
   evening_enabled: !input enable_evening
@@ -212,6 +225,64 @@ variables:
   evening_reset: "{{ ((morning_reset if two_reminders else evening_seconds) + 43200) % 86400 }}"
   randomizer_enabled: !input enable_randomizer
   max_delay: !input random_delay_window
+  morning_message: !input morning_message
+  evening_message: !input evening_message
+  random_snooze: !input enable_random_snooze
+  fixed_snooze: !input fixed_snooze_duration
+
+  timer_configured: "{{ (delay_timer | default('', true) | string | trim) not in ['', 'none', 'None'] }}"
+  timer_entity: "{{ delay_timer | string | trim if timer_configured else '' }}"
+  timer_active: "{{ timer_configured and states(timer_entity) not in ['unknown', 'unavailable'] }}"
+
+  id_part: "{{ (this.attributes.id | default(this.entity_id, true)) | string | slugify }}"
+  snooze_prefix: "{{ 'tb_snooze_' ~ id_part ~ '_' }}"
+  marked_prefix: "{{ 'tb_marked_' ~ id_part ~ '_' }}"
+  action_name: >-
+    {{ (trigger.event.data.action | default(''))
+       if (trigger.id | default('')) == 'notification_action' and trigger.event is defined
+       else '' }}
+  action_is_snooze: >-
+    {{ action_name.startswith(snooze_prefix)
+       and (action_name[snooze_prefix | length:] | regex_match('^[0-9]+$')) }}
+  action_is_marked: >-
+    {{ action_name.startswith(marked_prefix)
+       and (action_name[marked_prefix | length:] | regex_match('^[0-9]+$')) }}
+  action_expires: >-
+    {% if action_is_snooze %}
+      {{ action_name[snooze_prefix | length:] | int(0) }}
+    {% elif action_is_marked %}
+      {{ action_name[marked_prefix | length:] | int(0) }}
+    {% else %}
+      0
+    {% endif %}
+
+  in_morning_window: >-
+    {% set local = now() %}
+    {% set now_sec = local.hour * 3600 + local.minute * 60 + local.second + local.microsecond / 1000000 %}
+    {% set m_end = evening_reset if two_reminders else morning_reset %}
+    {{ morning_active and ((now_sec - morning_seconds) % 86400) < ((m_end - morning_seconds) % 86400) }}
+  in_evening_window: >-
+    {% set local = now() %}
+    {% set now_sec = local.hour * 3600 + local.minute * 60 + local.second + local.microsecond / 1000000 %}
+    {% set e_end = morning_reset if two_reminders else evening_reset %}
+    {{ evening_enabled and ((now_sec - evening_seconds) % 86400) < ((e_end - evening_seconds) % 86400) }}
+  active_expires_at: >-
+    {% if in_morning_window %}
+      {% set alarm = morning_seconds %}
+      {% set end = evening_reset if two_reminders else morning_reset %}
+    {% elif in_evening_window %}
+      {% set alarm = evening_seconds %}
+      {% set end = morning_reset if two_reminders else evening_reset %}
+    {% endif %}
+    {% if in_morning_window or in_evening_window %}
+      {% set local = now() %}
+      {% set midnight = local.replace(hour=0, minute=0, second=0, microsecond=0) %}
+      {% set alarm_day = -1 if local < midnight + timedelta(seconds=alarm) else 0 %}
+      {% set end_day = alarm_day + (1 if end < alarm else 0) %}
+      {{ as_timestamp(midnight + timedelta(days=end_day, seconds=end)) }}
+    {% else %}
+      0
+    {% endif %}
 
 mode: parallel
 max: 10
@@ -274,6 +345,12 @@ triggers:
       {% set now_min = now().hour * 60 + now().minute %}
       {{ evening_enabled and ((now_min - e_reset_min) % 1440) < 720 }}
     id: 'reset_evening'
+  - trigger: event
+    event_type: mobile_app_notification_action
+    id: 'notification_action'
+  - trigger: event
+    event_type: timer.finished
+    id: 'timer_finished'
 
 actions:
   - choose:
@@ -310,6 +387,13 @@ actions:
             message: "clear_notification"
             data:
               tag: !input notification_tag
+          - if:
+              - condition: template
+                value_template: "{{ timer_active }}"
+            then:
+              - action: timer.cancel
+                target:
+                  entity_id: "{{ timer_entity }}"
 
       # 2. Reminder loop for the current tracking window
       - conditions:
@@ -327,12 +411,6 @@ actions:
         sequence:
           - variables:
               morning_alarm: "{{ trigger.id == 'morning_alarm' }}"
-              morning_message: !input morning_message
-              evening_message: !input evening_message
-              random_snooze: !input enable_random_snooze
-              fixed_snooze: !input fixed_snooze_duration
-              snooze_action: "{{ 'toothbrush_snooze_' ~ context.id }}"
-              marked_action: "{{ 'toothbrush_marked_' ~ context.id }}"
               expires_at: >
                 {% if two_reminders %}
                   {% set end = evening_reset if morning_alarm else morning_reset %}
@@ -346,79 +424,188 @@ actions:
                 {% set alarm_day = -1 if local < midnight + timedelta(seconds=alarm) else 0 %}
                 {% set end_day = alarm_day + (1 if end < alarm else 0) %}
                 {{ as_timestamp(midnight + timedelta(days=end_day, seconds=end)) }}
+              remaining_seconds: "{{ [expires_at - as_timestamp(now()), 0] | max }}"
+              planned_delay: "{{ (range(0, max_delay | int + 1) | random) * 60 if randomizer_enabled else 0 }}"
+              delay_seconds: "{{ [planned_delay | int, remaining_seconds | float] | min | int }}"
+              snooze_action: "{{ snooze_prefix ~ (expires_at | int) }}"
+              marked_action: "{{ marked_prefix ~ (expires_at | int) }}"
           - if:
               - condition: template
-                value_template: "{{ randomizer_enabled }}"
+                value_template: "{{ delay_seconds > 0 }}"
             then:
-              - delay:
-                  seconds: >
-                    {{ [([expires_at - as_timestamp(now()), 0] | max),
-                        (range(0, max_delay | int + 1) | random) * 60] | min }}
-          - repeat:
-              while:
-                - condition: template
-                  value_template: "{{ as_timestamp(now()) < expires_at }}"
-                - condition: state
-                  entity_id: !input brushed_helper
-                  state: 'off'
-              sequence:
-                - domain: mobile_app
-                  type: notify
-                  device_id: !input notification_device
-                  title: !input notification_title
-                  message: "{{ morning_message if morning_alarm else evening_message }}"
-                  data:
-                    channel: !input notification_channel
-                    importance: high
-                    group: !input notification_group
-                    tag: !input notification_tag
-                    ttl: 7200
-                    priority: high
-                    push:
-                      thread-id: !input notification_group
-                    actions:
-                      - action: "{{ snooze_action }}"
-                        title: "Snooze ⏳"
-                      - action: "{{ marked_action }}"
-                        title: "Already Brushed ✅"
-                - condition: state
-                  entity_id: !input brushed_helper
-                  state: 'off'
-                - wait_for_trigger:
-                    - trigger: event
-                      event_type: mobile_app_notification_action
-                      event_data:
-                        action: "{{ snooze_action }}"
-                    - trigger: event
-                      event_type: mobile_app_notification_action
-                      event_data:
-                        action: "{{ marked_action }}"
-                    - trigger: state
-                      entity_id: !input brushed_helper
-                      to: 'on'
-                  timeout:
-                    seconds: "{{ [expires_at - as_timestamp(now()), 0] | max }}"
-                  continue_on_timeout: false
-                - condition: template
-                  value_template: "{{ as_timestamp(now()) < expires_at }}"
-                - choose:
-                    - conditions:
-                        - condition: template
-                          value_template: "{{ wait.trigger.platform == 'event' and wait.trigger.event.data.action == marked_action }}"
-                      sequence:
-                        - action: input_boolean.turn_on
-                          target:
-                            entity_id: !input brushed_helper
-                    - conditions:
-                        - condition: template
-                          value_template: "{{ wait.trigger.platform == 'event' and wait.trigger.event.data.action == snooze_action }}"
-                      sequence:
-                        - variables:
-                            snooze_seconds: "{{ range(270, 331) | random if random_snooze else fixed_snooze | int * 60 }}"
-                        - delay:
-                            seconds: "{{ [snooze_seconds, [expires_at - as_timestamp(now()), 0] | max] | min }}"
+              - if:
+                  - condition: template
+                    value_template: "{{ delay_seconds >= remaining_seconds }}"
+                then:
+                  - stop: "Reminder window expires before delay completes"
+              - if:
+                  - condition: template
+                    value_template: "{{ timer_active }}"
+                then:
+                  - action: timer.start
+                    target:
+                      entity_id: "{{ timer_entity }}"
+                    data:
+                      duration: >-
+                        {{ '%02d:%02d:%02d' | format(
+                          delay_seconds // 3600,
+                          (delay_seconds % 3600) // 60,
+                          delay_seconds % 60
+                        ) }}
+                  - stop: "Randomizer delay handed off to timer"
+                else:
+                  - delay:
+                      seconds: "{{ delay_seconds }}"
+          - condition: template
+            value_template: "{{ as_timestamp(now()) < expires_at }}"
+          - condition: state
+            entity_id: !input brushed_helper
+            state: 'off'
+          - domain: mobile_app
+            type: notify
+            device_id: !input notification_device
+            title: !input notification_title
+            message: "{{ morning_message if morning_alarm else evening_message }}"
+            data:
+              channel: !input notification_channel
+              importance: high
+              group: !input notification_group
+              tag: !input notification_tag
+              ttl: 7200
+              priority: high
+              push:
+                thread-id: !input notification_group
+              actions:
+                - action: "{{ snooze_action }}"
+                  title: "Snooze ⏳"
+                - action: "{{ marked_action }}"
+                  title: "Already Brushed ✅"
 
-      # 3. Reset the helper and clear the expired notification.
+      # 3. Already Brushed button (survives restarts, rejects expired windows,
+      # clears the notification and any pending timer).
+      - conditions:
+          - condition: trigger
+            id: 'notification_action'
+          - condition: template
+            value_template: "{{ action_is_marked and as_timestamp(now()) < (action_expires | int(0)) }}"
+        sequence:
+          - action: input_boolean.turn_on
+            target:
+              entity_id: !input brushed_helper
+          - domain: mobile_app
+            type: notify
+            device_id: !input notification_device
+            message: "clear_notification"
+            data:
+              tag: !input notification_tag
+          - if:
+              - condition: template
+                value_template: "{{ timer_active }}"
+            then:
+              - action: timer.cancel
+                target:
+                  entity_id: "{{ timer_entity }}"
+
+      # 4. Snooze button (survives restarts before tap).
+      - conditions:
+          - condition: trigger
+            id: 'notification_action'
+          - condition: template
+            value_template: "{{ action_is_snooze and as_timestamp(now()) < (action_expires | int(0)) }}"
+          - condition: state
+            entity_id: !input brushed_helper
+            state: 'off'
+        sequence:
+          - variables:
+              snooze_seconds: "{{ range(270, 331) | random if random_snooze else fixed_snooze | int * 60 }}"
+              remaining_seconds: "{{ [(action_expires | int(0)) - as_timestamp(now()), 0] | max }}"
+          - if:
+              - condition: template
+                value_template: "{{ snooze_seconds > 0 }}"
+            then:
+              - if:
+                  - condition: template
+                    value_template: "{{ snooze_seconds >= remaining_seconds }}"
+                then:
+                  - stop: "Reminder window expires before snooze completes"
+              - if:
+                  - condition: template
+                    value_template: "{{ timer_active }}"
+                then:
+                  - action: timer.start
+                    target:
+                      entity_id: "{{ timer_entity }}"
+                    data:
+                      duration: >-
+                        {{ '%02d:%02d:%02d' | format(
+                          snooze_seconds // 3600,
+                          (snooze_seconds % 3600) // 60,
+                          snooze_seconds % 60
+                        ) }}
+                  - stop: "Snooze delay handed off to timer"
+                else:
+                  - delay:
+                      seconds: "{{ snooze_seconds }}"
+          - condition: template
+            value_template: "{{ as_timestamp(now()) < (action_expires | int(0)) }}"
+          - condition: state
+            entity_id: !input brushed_helper
+            state: 'off'
+          - domain: mobile_app
+            type: notify
+            device_id: !input notification_device
+            title: !input notification_title
+            message: "{{ morning_message if in_morning_window else evening_message }}"
+            data:
+              channel: !input notification_channel
+              importance: high
+              group: !input notification_group
+              tag: !input notification_tag
+              ttl: 7200
+              priority: high
+              push:
+                thread-id: !input notification_group
+              actions:
+                - action: "{{ snooze_prefix ~ (action_expires | int(0)) }}"
+                  title: "Snooze ⏳"
+                - action: "{{ marked_prefix ~ (action_expires | int(0)) }}"
+                  title: "Already Brushed ✅"
+
+      # 5. Optional timer finished.
+      - conditions:
+          - condition: trigger
+            id: 'timer_finished'
+          - condition: template
+            value_template: "{{ timer_active and trigger.event.data.entity_id == timer_entity }}"
+          - condition: template
+            value_template: "{{ in_morning_window or in_evening_window }}"
+          - condition: template
+            value_template: "{{ as_timestamp(now()) < (active_expires_at | float(0)) }}"
+          - condition: state
+            entity_id: !input brushed_helper
+            state: 'off'
+        sequence:
+          - domain: mobile_app
+            type: notify
+            device_id: !input notification_device
+            title: !input notification_title
+            message: "{{ morning_message if in_morning_window else evening_message }}"
+            data:
+              channel: !input notification_channel
+              importance: high
+              group: !input notification_group
+              tag: !input notification_tag
+              ttl: 7200
+              priority: high
+              push:
+                thread-id: !input notification_group
+              actions:
+                - action: "{{ snooze_prefix ~ (active_expires_at | int) }}"
+                  title: "Snooze ⏳"
+                - action: "{{ marked_prefix ~ (active_expires_at | int) }}"
+                  title: "Already Brushed ✅"
+
+      # 6. Reset the helper and clear the expired notification.
       - conditions:
           - condition: trigger
             id:
@@ -445,3 +632,10 @@ actions:
             message: "clear_notification"
             data:
               tag: !input notification_tag
+          - if:
+              - condition: template
+                value_template: "{{ timer_active }}"
+            then:
+              - action: timer.cancel
+                target:
+                  entity_id: "{{ timer_entity }}"
