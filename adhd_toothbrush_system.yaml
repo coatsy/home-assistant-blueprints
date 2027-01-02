@@ -193,8 +193,8 @@ blueprint:
             Optional timer helper to replace in-memory randomizer and snooze delays
             so pending reminders survive Home Assistant restarts and automation reloads.
             Leave empty to use built-in delays (no new helper needed).
-            If used, enable "Restore" on the timer helper and use a separate timer per
-            automation instance.
+            If used, enable "Restore" and dedicate a separate timer to each automation
+            instance. Do not share it with other automations.
           default: ""
           selector:
             entity:
@@ -350,6 +350,8 @@ triggers:
     id: 'notification_action'
   - trigger: event
     event_type: timer.finished
+    event_data:
+      entity_id: "{{ (delay_timer | default('', true) | string | trim) if (delay_timer | default('', true) | string | trim) not in ['', 'none', 'None'] else '__disabled__' }}"
     id: 'timer_finished'
 
 actions:
